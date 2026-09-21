@@ -15,7 +15,17 @@ def ingest_documents():
         encoding="utf-8")
     documents = loader.load() #A document loader reads the source file and converts it into LangChain's standardized Document representation, making the data easier to pass through subsequent LangChain components such as splitters, retrievers, and vector stores.
     
-    document_splitter = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=200)
+    document_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=800,
+        chunk_overlap=120,
+        separators=[
+            "\n\n",
+            "\n",
+            ". ",
+            " ",
+            ""
+        ]
+    )
 
     chunks = document_splitter.split_documents(documents)
     

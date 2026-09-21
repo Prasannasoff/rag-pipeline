@@ -53,9 +53,94 @@ llm = ChatGroq(
     temperature=0
 )
 
-# -----------------------------
-# Prompt
-# -----------------------------
+
+# ============================================================
+# Multi-Query Prompt
+# ============================================================
+
+multi_query_prompt = ChatPromptTemplate.from_template(
+    """
+You are helping a RAG system retrieve information from internal
+system architecture documentation.
+
+Generate 4 different search queries for the user's question.
+
+The queries should express the same information need using different
+words, concepts, and technical terminology.
+
+The goal is to improve document retrieval when the user's wording
+does not exactly match the wording used in the documentation.
+
+Do not answer the question.
+
+Return only the 4 search queries, one per line.
+
+User question:
+{question}
+"""
+)
+
+
+# ============================================================
+# Generate Multiple Queries
+# ============================================================
+
+def generate_queries(question: str):
+
+    messages = multi_query_prompt.invoke({
+        "question": question
+    })
+
+    response = llm.invoke(messages)
+
+    queries = [
+        query.strip()
+        for query in response.content.split("\n")
+        if query.strip()
+    ]
+
+    # Keep only first 4 queries
+    return queries[:4]
+
+
+# ============================================================
+# Multi-Query Retrieval
+# ============================================================
+
+def retrieve_documents(question: str):
+
+    # Generate alternative queries
+    queries = generate_queries(question)
+
+    print("\nGenerated queries:")
+    print("-" * 50)
+
+    for i, query in enumerate(queries):
+        print(f"{i + 1}. {query}")
+
+    # Store unique documents
+    unique_documents = {}
+
+    # Search Chroma for every query
+    for query in queries:
+
+        documents = retriever.invoke(query)
+
+        for document in documents:
+
+            # Use document content as the unique key
+            document_key = document.page_content.strip()
+
+            if document_key not in unique_documents:
+                unique_documents[document_key] = document
+
+    return list(unique_documents.values())
+
+
+# ============================================================
+# Answer Prompt
+# ============================================================
+
 prompt = ChatPromptTemplate.from_template(
     """
 You are a question-answering assistant for our internal system architecture.
@@ -101,10 +186,18 @@ Answer:
 """
 )
 
+
+# ============================================================
+# Ask Question
+# ============================================================
+
 def ask_question(question: str):
 
-    # Retrieve relevant chunks
-    documents = retriever.invoke(question)
+    # --------------------------------
+    # Multi-query retrieval
+    # --------------------------------
+
+    documents = retrieve_documents(question)
 
     print("\nRetrieved chunks:")
     print("-" * 50)
@@ -112,27 +205,40 @@ def ask_question(question: str):
     for i, document in enumerate(documents):
 
         print(f"\nChunk {i + 1}:")
-        print(document.page_content[:300])
+        print(document.page_content)
 
+    # --------------------------------
     # Combine retrieved context
+    # --------------------------------
+
     context = "\n\n".join(
         document.page_content
         for document in documents
     )
 
-    # Create prompt
+    # --------------------------------
+    # Create answer prompt
+    # --------------------------------
+
     messages = prompt.invoke({
         "context": context,
         "question": question
     })
 
+    # --------------------------------
     # Generate answer
+    # --------------------------------
+
     response = llm.invoke(messages)
 
     print("\nAnswer:")
     print("-" * 50)
     print(response.content)
 
+
+# ============================================================
+# Main
+# ============================================================
 
 if __name__ == "__main__":
 
