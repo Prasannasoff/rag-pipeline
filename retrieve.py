@@ -39,7 +39,7 @@ vector_store = Chroma(
 
 retriever = vector_store.as_retriever(
     search_kwargs={
-        "k": 4
+        "k": 3
     }
 )
 
@@ -60,20 +60,18 @@ llm = ChatGroq(
 
 multi_query_prompt = ChatPromptTemplate.from_template(
     """
-You are helping a RAG system retrieve information from internal
-system architecture documentation.
+You are generating search queries for a RAG system.
 
-Generate 4 different search queries for the user's question.
+Generate 4 alternative search queries for the user's question.
 
-The queries should express the same information need using different
-words, concepts, and technical terminology.
+IMPORTANT:
+- Preserve the exact intent of the original question.
+- Do not broaden the question or introduce new topics.
+- Use different wording, terminology, and sentence structures.
+- Keep the queries focused on the same information requested by the user.
+- Do not answer the question.
 
-The goal is to improve document retrieval when the user's wording
-does not exactly match the wording used in the documentation.
-
-Do not answer the question.
-
-Return only the 4 search queries, one per line.
+Return only 4 search queries, one per line.
 
 User question:
 {question}
@@ -109,7 +107,6 @@ def generate_queries(question: str):
 
 def retrieve_documents(question: str):
 
-    # Generate alternative queries
     queries = generate_queries(question)
 
     print("\nGenerated queries:")
@@ -118,23 +115,94 @@ def retrieve_documents(question: str):
     for i, query in enumerate(queries):
         print(f"{i + 1}. {query}")
 
-    # Store unique documents
-    unique_documents = {}
+    # Store results separately for each query
+    all_results = []
 
-    # Search Chroma for every query
     for query in queries:
 
         documents = retriever.invoke(query)
 
-        for document in documents:
+        all_results.append({
+            "query": query,
+            "documents": documents
+        })         
+        # Here, each result is stored as a dictionary.
+        # "query" is the key and the generated query(MultiQuery) is its value.
+        # "documents" is the key and the list of retrieved documents is its value.
+        # So, all_results contains a list of dictionaries,
+        # where each dictionary stores one query and its retrieved documents.
 
-            # Use document content as the unique key
+    return all_results
+
+def reciprocal_rank_fusion(all_results, k=60):
+
+    fused_scores = {}
+    document_map = {}
+
+    for result in all_results:
+
+        documents = result["documents"]
+
+        for rank, document in enumerate(documents, start=1):
+
             document_key = document.page_content.strip()
 
-            if document_key not in unique_documents:
-                unique_documents[document_key] = document
+            # Store document
+            document_map[document_key] = document             
+            # document_map is a dictionary where:
+            # document_key = retrieved chunk text (key)
+            # document = complete LangChain Document object (value)
+            # The Document object contains page_content and metadata.
+            #
+            # So, this stores:
+            # retrieved chunk text as key -> complete Document object
 
-    return list(unique_documents.values())
+            # Calculate RRF score
+            score = 1 / (k + rank)
+
+            if document_key not in fused_scores:
+                fused_scores[document_key] = 0
+                 # If this chunk is appearing for the first time,
+                # create the chunk text as the key and set its score to 0.
+
+            fused_scores[document_key] += score
+                        # Here:
+            # document_key = retrieved chunk text (key)
+            # score = RRF score (value)
+            #
+            # If the same chunk is retrieved by multiple queries,
+            # its RRF score is added to the existing score.
+            #
+            # So, chunks retrieved by multiple queries accumulate
+            # a higher total RRF score.
+
+    ranked_documents = sorted(
+        fused_scores.items(),
+        key=lambda x: x[1],
+        reverse=True
+    )
+     # Here, fused_scores contains:
+    # retrieved chunk text -> total RRF score
+    #
+    # x[0] = key (chunk text)
+    # x[1] = value (RRF score)
+    #
+    # We sort using x[1], which means we sort by RRF score.
+    # reverse=True means the highest RRF score comes first.
+
+    # Return documents in RRF order
+    results = []
+
+    for document_key, score in ranked_documents:
+
+        document = document_map[document_key]
+
+        results.append({
+            "document": document,
+            "score": score
+        })
+
+    return results
 
 
 # ============================================================
@@ -197,23 +265,31 @@ def ask_question(question: str):
     # Multi-query retrieval
     # --------------------------------
 
-    documents = retrieve_documents(question)
+    all_results = retrieve_documents(question)
+    fused_results = reciprocal_rank_fusion(all_results)
+
+    print("\nRRF Ranked Results:")
+    print("-" * 50)
+
+    for i, result in enumerate(fused_results):
+        print(f"\nRank {i + 1}")
+        print(f"RRF Score: {result['score']:.6f}")
+        print(result["document"].page_content)
 
     print("\nRetrieved chunks:")
     print("-" * 50)
 
-    for i, document in enumerate(documents):
-
+    for i, result in enumerate(fused_results[:2]):
         print(f"\nChunk {i + 1}:")
-        print(document.page_content)
+        print(result["document"].page_content)
 
     # --------------------------------
     # Combine retrieved context
     # --------------------------------
 
     context = "\n\n".join(
-        document.page_content
-        for document in documents
+        result["document"].page_content
+        for result in fused_results[:1]
     )
 
     # --------------------------------
