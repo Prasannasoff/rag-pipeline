@@ -3,8 +3,8 @@ from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
-
 from langchain_core.prompts import ChatPromptTemplate
+from sentence_transformers import CrossEncoder
 
 
 load_dotenv()
@@ -21,6 +21,9 @@ embeddings = HuggingFaceEmbeddings(
     model_name="BAAI/bge-small-en-v1.5"
 )
 
+reranker = CrossEncoder(
+    "BAAI/bge-reranker-base"
+)
 
 # -----------------------------
 # Load Chroma
@@ -39,7 +42,7 @@ vector_store = Chroma(
 
 retriever = vector_store.as_retriever(
     search_kwargs={
-        "k": 3
+        "k": 2
     }
 )
 
@@ -98,7 +101,7 @@ def generate_queries(question: str):
     ]
 
     # Keep only first 4 queries
-    return queries[:4]
+    return queries[:3]
 
 
 # ============================================================
@@ -195,7 +198,7 @@ def reciprocal_rank_fusion(all_results, k=60):
 
     for document_key, score in ranked_documents:
 
-        document = document_map[document_key]
+        document = document_map[document_key] #document = total LangChain Document Object
 
         results.append({
             "document": document,
@@ -203,6 +206,61 @@ def reciprocal_rank_fusion(all_results, k=60):
         })
 
     return results
+
+
+# ============================================================
+# Re-ranking
+# ============================================================
+
+def rerank_documents(question, fused_results, top_k=3):
+
+    # Take RRF ranked documents as candidates
+    candidates = fused_results
+
+    # Create question-document pairs
+    pairs = [
+        [question, result["document"].page_content]
+        for result in candidates
+    ]
+
+    #This pair provides list like
+#     [
+#     [
+#         "Why we built cdc architecture",
+#         "The reason for building the CDC architecture was to solve..."
+#     ],
+#     [
+#         "Why we built cdc architecture",
+#         "The outbox table also provides a reliable source..."
+#     ],
+#     [
+#         "Why we built cdc architecture",
+#         "The snapshot function collects the required information..."
+#     ]
+# ]
+
+    # Calculate relevance scores
+    scores = reranker.predict(pairs)
+
+    # Attach reranker score to each document
+    reranked_results = []
+
+    for result, score in zip(candidates, scores):
+
+        reranked_results.append({
+            "document": result["document"],
+            "rrf_score": result["score"],
+            "rerank_score": float(score)
+        })
+
+    # Sort by reranker score
+    reranked_results.sort(
+        key=lambda x: x["rerank_score"],
+        reverse=True
+    )
+
+    # Return top documents
+    return reranked_results[:top_k]
 
 
 # ============================================================
@@ -266,30 +324,31 @@ def ask_question(question: str):
     # --------------------------------
 
     all_results = retrieve_documents(question)
+    # This retrieves documents for each generated multi-query.
+    # The results contain the generated query and its retrieved documents.
+
     fused_results = reciprocal_rank_fusion(all_results)
+    # Each result contains the retrieved document (chunk) and its RRF score.
+    # Chunks that appear across multiple queries can get a higher RRF score.
+
+    rerank_score = rerank_documents(question, fused_results)
+    # This checks the relevance between the original user question and each retrieved chunk.
+    # The reranker uses the original user question, not the generated multi-queries.
+    # It assigns a relevance score to each chunk and returns the top relevant chunks.
 
     print("\nRRF Ranked Results:")
     print("-" * 50)
 
-    for i, result in enumerate(fused_results):
+    for i, result in enumerate(rerank_score):
         print(f"\nRank {i + 1}")
-        print(f"RRF Score: {result['score']:.6f}")
+        print("\nRetrieved chunks: and its score")
+        print(f"RRF Score: {result['rrf_score']:.6f}")
+        print(f"Rerank Score: {result['rerank_score']:.6f}")
         print(result["document"].page_content)
-
-    print("\nRetrieved chunks:")
-    print("-" * 50)
-
-    for i, result in enumerate(fused_results[:2]):
-        print(f"\nChunk {i + 1}:")
-        print(result["document"].page_content)
-
-    # --------------------------------
-    # Combine retrieved context
-    # --------------------------------
 
     context = "\n\n".join(
         result["document"].page_content
-        for result in fused_results[:1]
+        for result in rerank_score[:2]
     )
 
     # --------------------------------
