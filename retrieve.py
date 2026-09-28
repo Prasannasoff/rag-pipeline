@@ -56,6 +56,21 @@ llm = ChatGroq(
     temperature=0
 )
 
+class RAGState(TypedDict):
+
+    question: str
+
+    generated_queries: list[str]
+
+    retrieved_documents: list
+
+    fused_documents: list
+
+    reranked_documents: list
+
+    context: str
+
+    answer: str
 
 # ============================================================
 # Multi-Query Prompt
@@ -86,7 +101,11 @@ User question:
 # Generate Multiple Queries
 # ============================================================
 
-def generate_queries(question: str):
+def generate_queries_node(state: RAGState):
+
+    print("NODE: Generate Multi Queries")
+        
+    question = state["question"]
 
     messages = multi_query_prompt.invoke({
         "question": question
@@ -100,23 +119,26 @@ def generate_queries(question: str):
         if query.strip()
     ]
 
-    # Keep only first 4 queries
-    return queries[:3]
+    # Keep only first 3 queries
+    queries = queries[:3]
+
+    for i, query in enumerate(queries):
+        print(f"{i + 1}. {query}")
+
+    return {
+        "generated_queries": queries
+    }
 
 
 # ============================================================
 # Multi-Query Retrieval
 # ============================================================
 
-def retrieve_documents(question: str):
+def retrieve_documents_node(state: RAGState):
 
-    queries = generate_queries(question)
+    print("NODE: Retrieve Documents")
 
-    print("\nGenerated queries:")
-    print("-" * 50)
-
-    for i, query in enumerate(queries):
-        print(f"{i + 1}. {query}")
+    queries = state["generated_queries"]
 
     # Store results separately for each query
     all_results = []
@@ -135,9 +157,20 @@ def retrieve_documents(question: str):
         # So, all_results contains a list of dictionaries,
         # where each dictionary stores one query and its retrieved documents.
 
-    return all_results
+    return {
+        "retrieved_documents": all_results
+    }
 
-def reciprocal_rank_fusion(all_results, k=60):
+def reciprocal_rank_fusion_node(state: RAGState):
+
+    # Each result contains the retrieved document (chunk) and its RRF score.
+    # Chunks that appear across multiple queries can get a higher RRF score.
+
+    print("NODE: RRF")
+
+    all_results = state["retrieved_documents"]
+
+    k = 60
 
     fused_scores = {}
     document_map = {}
@@ -205,14 +238,26 @@ def reciprocal_rank_fusion(all_results, k=60):
             "score": score
         })
 
-    return results
+    return {
+        "fused_documents": results
+    }
 
 
 # ============================================================
 # Re-ranking
 # ============================================================
 
-def rerank_documents(question, fused_results, top_k=3):
+def rerank_node(state: RAGState):
+
+    # This checks the relevance between the original user question and each retrieved chunk.
+    # The reranker uses the original user question, not the generated multi-queries.
+    # It assigns a relevance score to each chunk and returns the top relevant chunks.
+
+    print("NODE: Re-Rank")
+
+    question = state["question"]
+
+    fused_results = state["fused_documents"]
 
     # Take RRF ranked documents as candidates
     candidates = fused_results
@@ -259,8 +304,54 @@ def rerank_documents(question, fused_results, top_k=3):
         reverse=True
     )
 
+    reranked_results = reranked_results[:3]
+
     # Return top documents
-    return reranked_results[:top_k]
+    print(
+        f"Documents after reranking: {len(reranked_results)}"
+    )
+
+    for i, result in enumerate(
+        reranked_results
+    ):
+
+        print(
+            f"\nRank {i + 1}"
+        )
+
+        print(
+            f"RRF Score: "
+            f"{result['rrf_score']:.6f}"
+        )
+
+        print(
+            f"Rerank Score: "
+            f"{result['rerank_score']:.6f}"
+        )
+
+        print(
+            result["document"].page_content
+        )
+
+    return {
+        "reranked_documents": reranked_results
+    }
+
+def build_context_node(state: RAGState):
+
+    print("NODE: Build Context")
+
+    reranked_documents = state["reranked_documents"]
+
+    # Give top 2 documents to LLM
+    context = "\n\n".join(
+        result["document"].page_content
+        for result in reranked_documents[:2]
+    )
+
+    return {
+        "context": context
+    }
 
 
 # ============================================================
@@ -313,62 +404,107 @@ Answer:
 )
 
 
-# ============================================================
-# Ask Question
-# ============================================================
+def build_graph():
+
+    graph = StateGraph(RAGState)
+
+
+    # --------------------------------------------------------
+    # Add Nodes
+    # --------------------------------------------------------
+
+    graph.add_node(
+        "generate_queries",
+        generate_queries_node
+    )
+
+    graph.add_node(
+        "retrieve",
+        retrieve_documents_node
+    )
+
+    graph.add_node(
+        "rrf",
+        rrf_node
+    )
+
+    graph.add_node(
+        "rerank",
+        rerank_node
+    )
+
+    graph.add_node(
+        "build_context",
+        build_context_node
+    )
+
+    graph.add_node(
+        "generate_answer",
+        generate_answer_node
+    )
+
+
+    # --------------------------------------------------------
+    # Add Edges
+    # --------------------------------------------------------
+
+    graph.add_edge(
+        START,
+        "generate_queries"
+    )
+
+    graph.add_edge(
+        "generate_queries",
+        "retrieve"
+    )
+
+    graph.add_edge(
+        "retrieve",
+        "rrf"
+    )
+
+    graph.add_edge(
+        "rrf",
+        "rerank"
+    )
+
+    graph.add_edge(
+        "rerank",
+        "build_context"
+    )
+
+    graph.add_edge(
+        "build_context",
+        "generate_answer"
+    )
+
+    graph.add_edge(
+        "generate_answer",
+        END
+    )
+
+
+    # --------------------------------------------------------
+    # Compile
+    # --------------------------------------------------------
+
+    return graph.compile()
+
+rag_graph = build_graph()
+
 
 def ask_question(question: str):
 
-    # --------------------------------
-    # Multi-query retrieval
-    # --------------------------------
+    initial_state = {"question": question }
 
-    all_results = retrieve_documents(question)
-    # This retrieves documents for each generated multi-query.
-    # The results contain the generated query and its retrieved documents.
-
-    fused_results = reciprocal_rank_fusion(all_results)
-    # Each result contains the retrieved document (chunk) and its RRF score.
-    # Chunks that appear across multiple queries can get a higher RRF score.
-
-    rerank_score = rerank_documents(question, fused_results)
-    # This checks the relevance between the original user question and each retrieved chunk.
-    # The reranker uses the original user question, not the generated multi-queries.
-    # It assigns a relevance score to each chunk and returns the top relevant chunks.
-
-    print("\nRRF Ranked Results:")
-    print("-" * 50)
-
-    for i, result in enumerate(rerank_score):
-        print(f"\nRank {i + 1}")
-        print("\nRetrieved chunks: and its score")
-        print(f"RRF Score: {result['rrf_score']:.6f}")
-        print(f"Rerank Score: {result['rerank_score']:.6f}")
-        print(result["document"].page_content)
-
-    context = "\n\n".join(
-        result["document"].page_content
-        for result in rerank_score[:2]
+    result = rag_graph.invoke(
+        initial_state
     )
 
-    # --------------------------------
-    # Create answer prompt
-    # --------------------------------
+    print("FINAL ANSWER")
 
-    messages = prompt.invoke({
-        "context": context,
-        "question": question
-    })
+    print(result["answer"]) 
 
-    # --------------------------------
-    # Generate answer
-    # --------------------------------
-
-    response = llm.invoke(messages)
-
-    print("\nAnswer:")
-    print("-" * 50)
-    print(response.content)
 
 
 # ============================================================
