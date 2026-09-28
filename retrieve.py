@@ -1,10 +1,12 @@
 from dotenv import load_dotenv
 
+from typing import TypedDict
 from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
 from langchain_core.prompts import ChatPromptTemplate
 from sentence_transformers import CrossEncoder
+from langgraph.graph import StateGraph, START, END
 
 
 load_dotenv()
@@ -55,6 +57,13 @@ llm = ChatGroq(
     model="openai/gpt-oss-20b",
     temperature=0
 )
+
+# Basically, in LangGraph, we define the flow of a pipeline by representing each module  as a node and connecting those nodes using edges which defines the execution flow.
+
+# Here, we have one shared state class, `RAGState`, where the data produced by one node is stored and made available to the next node.
+
+# The main advantage of using LangGraph is that we can dynamically control and change the flow of the RAG pipeline based on certain conditions. For example, if the retrieved context is not relevant enough, we can route the workflow back to query generation or retrieval, retry the process, and then continue to the answer generation once we have better results.
+
 
 class RAGState(TypedDict):
 
@@ -403,6 +412,30 @@ Answer:
 """
 )
 
+def generate_answer_node(state: RAGState):
+
+    question = state["question"]
+
+    context = state["context"]
+
+    print("NODE: Generate Answer")
+
+    messages = prompt.invoke({
+
+        "context": context,
+
+        "question": question
+
+    })
+
+    response = llm.invoke(messages)
+
+    answer = response.content
+
+    return {
+        "answer": answer
+    }
+
 
 def build_graph():
 
@@ -425,7 +458,7 @@ def build_graph():
 
     graph.add_node(
         "rrf",
-        rrf_node
+        reciprocal_rank_fusion_node
     )
 
     graph.add_node(
